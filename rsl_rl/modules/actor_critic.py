@@ -25,6 +25,7 @@ class ActorCritic(nn.Module):
         activation="elu",
         init_noise_std=1.0,
         noise_std_type: str = "scalar",
+        use_motion_encoder: bool = False,  # fascilitate ablation study
         **kwargs,
     ):
         if kwargs:
@@ -37,6 +38,18 @@ class ActorCritic(nn.Module):
 
         mlp_input_dim_a = num_actor_obs
         mlp_input_dim_c = num_critic_obs
+
+        # TODO: Encoder
+        self.use_motion_encoder = use_motion_encoder
+        self.proprio_dim = num_actor_obs
+        if use_motion_encoder:
+            self.motion_encoder = CrossAttentionMotionEncoder(
+                motion_dim=0, 
+                proprio_dim=self.proprio_dim, 
+                embed_dim=128, 
+                num_heads=4
+            )
+
         # Policy
         actor_layers = []
         actor_layers.append(nn.Linear(mlp_input_dim_a, actor_hidden_dims[0]))
@@ -61,6 +74,8 @@ class ActorCritic(nn.Module):
                 critic_layers.append(activation)
         self.critic = nn.Sequential(*critic_layers)
 
+        if use_motion_encoder:
+            print(f"Encoder: {self.motion_encoder}")
         print(f"Actor MLP: {self.actor}")
         print(f"Critic MLP: {self.critic}")
 
@@ -106,7 +121,13 @@ class ActorCritic(nn.Module):
 
     def update_distribution(self, observations):
         # compute mean
-        mean = self.actor(observations)
+        if self.use_motion_encoder:
+            motion_seq = observations[:, :-self.proprio_dim]
+            proprio = observations[:, -self.proprio_dim:]
+            motion_embedding = self.motion_encoder(motion_seq, proprio)
+            mean = self.actor(torch.cat([motion_embedding, proprio], dim=-1))
+        else:
+            mean = self.actor(observations)
         # compute standard deviation
         if self.noise_std_type == "scalar":
             std = self.std.expand_as(mean)
@@ -125,7 +146,13 @@ class ActorCritic(nn.Module):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     def act_inference(self, observations):
-        actions_mean = self.actor(observations)
+        if self.use_motion_encoder:
+            motion_seq = observations[:, :-self.proprio_dim]
+            proprio = observations[:, -self.proprio_dim:]
+            motion_embedding = self.motion_encoder(motion_seq, proprio)
+            actions_mean = self.actor(torch.cat([motion_embedding, proprio], dim=-1))
+        else:
+            actions_mean = self.actor(observations)
         return actions_mean
 
     def evaluate(self, critic_observations, **kwargs):
@@ -147,3 +174,31 @@ class ActorCritic(nn.Module):
 
         super().load_state_dict(state_dict, strict=strict)
         return True
+
+
+class CrossAttentionMotionEncoder(nn.Module):
+    def __init__(self, motion_dim, proprio_dim, embed_dim, num_heads=4):
+        super().__init__()
+        self.motion_proj = nn.Linear(motion_dim, embed_dim)
+        self.proprio_proj = nn.Linear(proprio_dim, embed_dim)
+        self.attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=num_heads, batch_first=True)
+        self.output_proj = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, motion_seq, proprio):
+        """
+        motion_seq: [B, T, D_motion]
+        proprio: [B, D_proprio]
+        """
+        B, T, _ = motion_seq.shape
+
+        # Project inputs
+        motion_encoded = self.motion_proj(motion_seq)  # [B, T, D_embed]
+        proprio_encoded = self.proprio_proj(proprio).unsqueeze(1)  # [B, 1, D_embed]
+
+        # Cross-attention: Q = proprio, K/V = motion
+        attn_output, _ = self.attn(query=proprio_encoded, key=motion_encoded, value=motion_encoded)
+        attn_output = attn_output.squeeze(1)  # [B, D_embed]
+
+        # Final projection
+        motion_embedding = self.output_proj(attn_output)  # [B, D_embed]
+        return motion_embedding
